@@ -1,28 +1,39 @@
-// Works in both CommonJS and ESM (.ts module type follows package.json);
-// getBuiltinModule exists since Node 22.3, require is the fallback.
-const fs = process.getBuiltinModule ? process.getBuiltinModule('fs') : require('fs');
-const b = fs.readFileSync(process.argv[2]);
-// Single in-place byte scan: output is never longer than input, so we
-// compact into the same buffer (no second 50MB allocation, no UTF-8
-// decode/encode round-trip; space/tab/newline are ASCII and every
-// multi-byte UTF-8 byte is > 32, so it passes through untouched).
-// pend = a whitespace run follows content on this line and may become
-// one space; it is dropped at end-of-line (trim) and never set before
-// the first content byte of a line (leading trim).
-let o = 0, pend = 0, started = 0;
-const len = b.length;
-for (let i = 0; i < len; i++) {
-  const c = b[i];
-  if (c > 32) {
-    if (pend) { b[o++] = 32; pend = 0; }
-    b[o++] = c; started = 1;
-  } else if (c === 10) {
-    pend = 0; started = 0; b[o++] = 10;
-  } else if (c === 32 || c === 9) {
-    if (started) pend = 1;
-  } else { // other control bytes: content, preserved as-is
-    if (pend) { b[o++] = 32; pend = 0; }
-    b[o++] = c; started = 1;
+import { readFileSync } from 'node:fs';
+
+// Whitespace squeezer: file argv[2] (or stdin) -> stdout.
+// Per line: collapse runs of internal whitespace to one space and trim
+// leading/trailing whitespace, while keeping the line-break structure.
+// Single in-place pass over the input Buffer (write index never passes
+// the read index), so no second buffer proportional to the input is used.
+const buf: Buffer = readFileSync(process.argv[2] ?? 0);
+
+let w = 0; // write index
+let pendingSpace = false; // a whitespace run followed real content on this line
+let lineStarted = false; // current line has emitted non-whitespace
+
+for (let r = 0; r < buf.length; r++) {
+  const b: number = buf[r];
+
+  if (b === 0x0a || (b === 0x0d && buf[r + 1] === 0x0a)) {
+    // LF or CRLF: end of line, drop any pending (trailing) space and
+    // emit the original line-break bytes unchanged.
+    pendingSpace = false;
+    lineStarted = false;
+    buf[w++] = b;
+    if (b === 0x0d) buf[w++] = buf[++r]; // consume the LF of a CRLF pair
+  } else if (b === 0x20 || b === 0x09 || b === 0x0b || b === 0x0c || b === 0x0d) {
+    // Space / tab / VT / FF / lone CR: remember it only if the line
+    // already has content, so leading and trailing runs vanish and an
+    // internal run becomes exactly one space.
+    if (lineStarted) pendingSpace = true;
+  } else {
+    if (pendingSpace) {
+      buf[w++] = 0x20;
+      pendingSpace = false;
+    }
+    buf[w++] = b;
+    lineStarted = true;
   }
 }
-process.stdout.write(b.subarray(0, o));
+
+process.stdout.write(buf.subarray(0, w));
